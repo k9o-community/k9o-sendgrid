@@ -1,0 +1,279 @@
+openapi: "3.1.0"
+info:
+  title: SendGrid Runtime API
+  description: |
+    Runtime API of the SendGrid extension. It serves the webhook ingress `POST /sendgrid`, which records SendGrid Event Webhook batches in the project's own tables, `GET /state` to the Console page, the platform-only sender check `POST /email-sender/verify`, and two direct send routes, `POST /mail/send` and `POST /mail/batch`, which refuse because a direct call has no sender address. The platform's messaging API sends email through this extension's function; each send is one SendGrid call through the platform's credential egress on the `sendgrid-api` role. The credential is bound to the install in the Console and added by the platform; the extension holds none.
+
+    The gateway verifies the Ed25519 signature of a webhook batch before the extension sees it. An event whose type is not in the install's Recorded event types setting is acknowledged and counted, and nothing is stored for it.
+
+    The operator routes need the project role PROJECT_ADMIN. A request body never changes an install setting and never names a sender, a host or a url. Errors from the send routes have the form `{ "error": { "code", "message", "context" } }`.
+  version: "1.4.4"
+  contact:
+    name: Kilimanjaro
+    url: https://kilimanjaro.dev
+
+servers:
+  - url: "https://{orgSlug}.{apiHost}/@{projectSlug}/extensions/sendgrid/v1"
+    description: SendGrid runtime API (project-scoped, v2.5.68 URL grammar)
+    variables:
+      orgSlug:
+        default: "my-org"
+        description: Organisation slug
+      apiHost:
+        default: "api-host"
+        description: The API host of your deployment
+      projectSlug:
+        default: "my-project"
+        description: Project slug (kebab-case; `[a-z][a-z0-9-]{1,62}`)
+
+tags:
+  - name: webhook
+    description: Webhook receiver (signature verified by the platform before the function runs)
+  - name: mail
+    description: Direct send routes (they refuse)
+  - name: sender
+    description: The From address check (platform only)
+  - name: sync
+    description: Sync state
+
+paths:
+
+  /sendgrid:
+    post:
+      operationId: webhook_receive
+      x-k9o-method: "webhooks.receive"
+      summary: "Inbound SendGrid Event Webhook receiver"
+      description: |
+        Receives SendGrid Event Webhook batches. The platform verifies the Ed25519 signature (`sendgrid-v3-ed25519`) before the function runs; a batch that fails verification never reaches it. The function records each event in the project's tables.
+
+        Supported event types: processed, delivered, deferred, bounce, dropped, open, click, spamreport, unsubscribe, group_unsubscribe, group_resubscribe. An event whose type is not in the Recorded event types setting is acknowledged and counted per type, and nothing else is stored. A setting that cannot be read fails the delivery, so the gateway retries it.
+      tags: [webhook]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              description: "Batch of SendGrid event objects (vendor-specific shape per event type)"
+              items:
+                type: object
+                additionalProperties: true
+      responses:
+        "200":
+          description: Batch processed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  applied: { type: integer }
+                  duplicate: { type: integer }
+                  ignored: { type: integer }
+                  dropped: { type: integer }
+        default:
+          description: Error
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/K9oErrorEnvelope" }
+
+  /mail/send:
+    post:
+      operationId: mail_send
+      x-k9o-method: "mail.send"
+      summary: "Direct send (refused)"
+      description: |
+        Refuses. A direct call has no sender address: the From address is the install's Email From address setting, which the platform puts on each email frame and never serves to the extension's routes. Nothing is sent and nothing is written. The platform's messaging API sends email through this extension's function instead.
+
+        The route needs the project role PROJECT_ADMIN. With Email sending turned off it answers 403 `K9O_FEATURE_DISABLED`; with the install settings unreadable it answers 503. A request body changes nothing.
+      tags: [mail]
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        "403":
+          description: Email sending is turned off for this install
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/K9oErrorEnvelope" }
+        "409":
+          description: "No sender (`K9O_STATE_CONFLICT`, context reason `sender_unavailable`)"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/K9oErrorEnvelope" }
+        default:
+          description: Error
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/K9oErrorEnvelope" }
+
+  /mail/batch:
+    post:
+      operationId: mail_batch
+      x-k9o-method: "mail.batch"
+      summary: "Direct batch send (refused)"
+      description: |
+        Refuses, for the same reason as `POST /mail/send`. A `recipients` list that is empty, missing or longer than the Recipients per batch setting is refused with 400 first.
+      tags: [mail]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                recipients:
+                  type: array
+                  items: { type: object, additionalProperties: true }
+              additionalProperties: true
+      responses:
+        "400":
+          description: recipients is missing, empty or over the setting
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/K9oErrorEnvelope" }
+        "403":
+          description: Email sending is turned off for this install
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/K9oErrorEnvelope" }
+        "409":
+          description: "No sender (`K9O_STATE_CONFLICT`, context reason `sender_unavailable`)"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/K9oErrorEnvelope" }
+        default:
+          description: Error
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/K9oErrorEnvelope" }
+
+  /email-sender/verify:
+    post:
+      operationId: email_sender_verify
+      x-k9o-method: "emailSender.verify"
+      summary: "Check the From address (platform only)"
+      description: |
+        Called by the platform when the Email From address is saved; any other caller is refused with 403. Makes two read-only calls to SendGrid and answers `verified` when the address is a verified sender or its domain is an authenticated domain on the account, and `not_verified` when neither is. When SendGrid cannot be read (a rate limit, an error, a list that may be longer than the one page read, or an answer over 64 KiB) it answers 502 `could_not_check`. Nothing of SendGrid's text is returned.
+      tags: [sender]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [value, installId]
+              properties:
+                value: { type: string, description: "One plain address" }
+                installId: { type: string }
+      responses:
+        "200":
+          description: The result
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [result]
+                properties:
+                  result: { type: string, enum: [verified, not_verified] }
+        "400":
+          description: The body is not one plain address and an install id
+        "403":
+          description: Not the platform's setting check
+        "502":
+          description: Could not check
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error: { type: string, enum: [could_not_check] }
+
+  /state:
+    get:
+      operationId: account_state_get
+      x-k9o-method: "sync.status"
+      summary: Get the state of a SendGrid account (sync state, engagement, suppressions)
+      description: |
+        The one path the Console page, this spec and the manifest's `external_endpoints` share for state. Reads the project's own tables; makes no SendGrid call and returns no key.
+        Counts are read through `tables.query`, which has no count and caps a page at 1000 rows, so each count is
+        capped at `count_cap` (1000); `approximate` is true when any count reached it.
+        `dropped_by_type` is the count of events dropped per event type because the type is not in the Recorded event types setting.
+        The backfill fields are absent: this extension does not run or record a backfill.
+      tags: [sync]
+      parameters:
+        - name: account_id
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Account state
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AccountState" }
+        "400":
+          description: account_id missing
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/K9oErrorEnvelope" }
+        default:
+          description: Error
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/K9oErrorEnvelope" }
+
+components:
+  schemas:
+
+    K9oErrorEnvelope:
+      type: object
+      description: "Error envelope. The send routes answer `{ error: { code, message, context } }`; `GET /state` answers `{ code, message }`."
+      properties:
+        code: { type: string }
+        message: { type: string }
+        error:
+          type: object
+          properties:
+            code: { type: string }
+            message: { type: string }
+            context:
+              type: object
+              additionalProperties: true
+
+    AccountState:
+      type: object
+      required: [sync_state, engagement, suppressions, dropped_by_type, count_cap, approximate]
+      properties:
+        sync_state: { $ref: "#/components/schemas/SyncState" }
+        engagement:
+          type: object
+          required: [total_messages, total_delivered, total_opened, total_clicked, total_bounced, total_unsubscribed]
+          properties:
+            total_messages: { type: integer }
+            total_delivered: { type: integer }
+            total_opened: { type: integer, description: "Open events recorded in the ledger" }
+            total_clicked: { type: integer, description: "Click events recorded in the ledger" }
+            total_bounced: { type: integer, description: "Bounce events recorded in the ledger (drops excluded)" }
+            total_unsubscribed: { type: integer }
+        suppressions:
+          type: object
+          required: [bounce, unsubscribe, spam_report]
+          properties:
+            bounce: { type: integer, description: "Rows in sg_bounces (bounces, blocks and drops)" }
+            unsubscribe: { type: integer, description: "unsubscribe and group_unsubscribe rows; resubscribes are not netted off" }
+            spam_report: { type: integer }
+        dropped_by_type:
+          type: object
+          additionalProperties: { type: integer }
+          description: "Events acknowledged and dropped, by event type (`other` for a label that is not one of the eleven)"
+        count_cap: { type: integer }
+        approximate: { type: boolean }
+
+    SyncState:
+      type: object
+      required: [account_id, total_events_seen, last_event_at]
+      properties:
+        account_id: { type: string }
+        installed_at: { type: integer, format: int64, description: "Epoch milliseconds" }
+        last_event_at: { type: [integer, "null"], format: int64, description: "Epoch milliseconds" }
+        total_events_seen: { type: integer }

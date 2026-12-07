@@ -1,0 +1,10 @@
+{
+  "kind": "messaging.send",
+  "channel": "email",
+  "sendId": "<send-id>",
+  "recipientIndex": 0,
+  "to": "<recipient-address>",
+  "from": "<from-address>",
+  "subject": "Your order has shipped",
+  "text": "Your order is on its way."
+}
